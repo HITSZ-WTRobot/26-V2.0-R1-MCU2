@@ -66,9 +66,6 @@ const osThreadAttr_t controller_attributes = {
 static void Auto_arm_control()
 {
   constexpr float kAutoRetreatArmLengthM = 0.35f;
-  constexpr int32_t kAutoRetreatTargetXmm = -350;
-  constexpr int32_t kAutoRetreatTargetYmm = 0;
-  constexpr int32_t kAutoRetreatTargetYawmm = 0;
 
   if (button_status & (1U << 8)) {
     Arm_AutoCatchAbortKeepPump();
@@ -83,23 +80,11 @@ static void Auto_arm_control()
 
   // button0->低卷轴, button2->中卷轴, button6->高卷轴
   if (button_status & (1U << 0)) {
-    if (Arm_AutoCatchStart(ARM_AUTO_CATCH_LOW)) {
-      InterboardComm_SendTargetMm(kAutoRetreatTargetXmm,
-                                  kAutoRetreatTargetYmm,
-                                  kAutoRetreatTargetYawmm);
-    }
+    (void)Arm_AutoCatchStart(ARM_AUTO_CATCH_LOW);
   } else if (button_status & (1U << 2)) {
-    if (Arm_AutoCatchStart(ARM_AUTO_CATCH_MID)) {
-      InterboardComm_SendTargetMm(kAutoRetreatTargetXmm,
-                                  kAutoRetreatTargetYmm,
-                                  kAutoRetreatTargetYawmm);
-    }
+    (void)Arm_AutoCatchStart(ARM_AUTO_CATCH_MID);
   } else if (button_status & (1U << 6)) {
-    if (Arm_AutoCatchStart(ARM_AUTO_CATCH_HIGH)) {
-      InterboardComm_SendTargetMm(kAutoRetreatTargetXmm,
-                                  kAutoRetreatTargetYmm,
-                                  kAutoRetreatTargetYawmm);
-    }
+    (void)Arm_AutoCatchStart(ARM_AUTO_CATCH_HIGH);
   }
 }
 
@@ -189,6 +174,7 @@ void controller_task(void *argument) {
       ExitCriticalSection(primask);
     }
 
+    bool run_auto_arm_control = false;
     const uint32_t primask = EnterCriticalSection();
     switch (joystick_mode) {
     case CHASSIS_MODE:
@@ -221,7 +207,7 @@ void controller_task(void *argument) {
       arm_vel_out = 0;
       break;
     case AUTO_ALIGN_MODE:
-      Auto_arm_control();
+      run_auto_arm_control = true;
       if (!Arm_AutoCatchBusy()) {
         clamp_vel_out = 0;
       }
@@ -240,6 +226,11 @@ void controller_task(void *argument) {
       break;
     }
     ExitCriticalSection(primask);
+
+    if (run_auto_arm_control) {
+      // Do not wait for inter-board ACK while interrupts are disabled.
+      Auto_arm_control();
+    }
 
     osDelay(10);
   }

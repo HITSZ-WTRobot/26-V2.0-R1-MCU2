@@ -2,6 +2,7 @@
 
 #include "usart.h"
 
+#include <cstdint>
 #include <string.h>
 
 namespace {
@@ -26,6 +27,8 @@ uint8_t g_rx_payload_len = 0U;
 uint8_t g_rx_payload_fill = 0U;
 uint8_t g_rx_checksum = 0U;
 uint8_t g_rx_payload[kMaxPayloadLen] = {0};
+
+uint8_t now_ms = 0U;
 
 static uint8_t CalcChecksum(uint8_t len, const uint8_t *payload) {
   uint8_t sum = len;
@@ -81,6 +84,7 @@ static void SendFrame(uint8_t cmd, const uint8_t *data, uint8_t data_len) {
 static bool WaitAck(uint8_t cmd, uint32_t timeout_ms) {
   const uint32_t start = HAL_GetTick();
   while ((uint32_t)(HAL_GetTick() - start) <= timeout_ms) {
+    now_ms = (uint8_t)(HAL_GetTick() & 0xFFU);
     if (g_rx_ack_cmd == cmd) {
       g_rx_ack_cmd = 0U;
       return true;
@@ -100,10 +104,10 @@ static void HandleFrame(uint8_t payload_len, const uint8_t *payload) {
   }
 }
 
-static void SendCommandWithAck(uint8_t cmd, const uint8_t *data, uint8_t data_len) {
+static bool SendCommandWithAck(uint8_t cmd, const uint8_t *data, uint8_t data_len) {
   g_rx_ack_cmd = 0U;
   SendFrame(cmd, data, data_len);
-  (void)WaitAck(cmd, kAckTimeoutMs);
+  return WaitAck(cmd, kAckTimeoutMs);
 }
 
 } // namespace
@@ -148,18 +152,18 @@ void InterboardComm_OnUartByte(uint8_t byte) {
   }
 }
 
-void InterboardComm_SendRetreatCommand(bool enable) {
+bool InterboardComm_SendRetreatCommand(bool enable) {
   const uint8_t payload = (uint8_t)(enable ? 1U : 0U);
-  SendCommandWithAck(kCmdRetreat, &payload, 1U);
+  return SendCommandWithAck(kCmdRetreat, &payload, 1U);
 }
 
 bool InterboardComm_IsRetreatRequested(void) { return false; }
 
-void InterboardComm_SendTargetMm(int32_t x_mm, int32_t y_mm, int32_t yaw_mm) {
+bool InterboardComm_SendTargetMm(int32_t x_mm, int32_t y_mm, int32_t yaw_mm) {
   uint8_t data[18] = {0};
   uint8_t len = 0U;
   len = AppendTlvI32(data, len, kTlvTypeX, x_mm);
   len = AppendTlvI32(data, len, kTlvTypeY, y_mm);
   len = AppendTlvI32(data, len, kTlvTypeYaw, yaw_mm);
-  SendCommandWithAck(kCmdTarget, data, len);
+  return SendCommandWithAck(kCmdTarget, data, len);
 }

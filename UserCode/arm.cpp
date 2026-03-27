@@ -67,12 +67,38 @@ enum AutoCatchState {
 static volatile AutoCatchState g_auto_catch_state = AUTO_CATCH_IDLE;
 static volatile uint32_t g_auto_catch_state_start_ms = 0;
 static volatile float g_auto_catch_target_height = ARM_CATCH_HEIGHT_LOW;
-static volatile float g_auto_retreat_length_m = 0.15f;
+static volatile float g_auto_retreat_length_m = -0.15f;
+
+constexpr int32_t kAutoRetreatTargetXmm = -150;
+constexpr int32_t kAutoRetreatTargetYmm = 0;
+constexpr int32_t kAutoRetreatTargetYawmm = 0;
 
 __attribute__((weak)) void Arm_AutoVehicleMove(float retreat_length_m,
                                                bool enable) {
   (void)retreat_length_m;
-  InterboardComm_SendRetreatCommand(enable);
+  static bool s_target_ready = false;
+  static bool s_retreat_enabled = false;
+
+  if (enable) {
+    if (!s_target_ready) {
+      s_target_ready = InterboardComm_SendTargetMm(kAutoRetreatTargetXmm,
+                                                   kAutoRetreatTargetYmm,
+                                                   kAutoRetreatTargetYawmm);
+      if (!s_target_ready) {
+        return;
+      }
+    }
+
+    if (!s_retreat_enabled) {
+      s_retreat_enabled = InterboardComm_SendRetreatCommand(true);
+    }
+  } else {
+    if (s_retreat_enabled) {
+      (void)InterboardComm_SendRetreatCommand(false);
+    }
+    s_retreat_enabled = false;
+    s_target_ready = false;
+  }
 }
 
 osTimerId_t arm_timHandle = nullptr;
