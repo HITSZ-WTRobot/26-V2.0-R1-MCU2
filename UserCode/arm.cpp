@@ -22,21 +22,21 @@
 #define ARM_ROTATE_ANGLE 320.0f
 
 #define ARM_AUTO_WAIT_HEIGHT_MS 600U
-#define ARM_AUTO_WAIT_ROTATE_MS 300U
+#define ARM_AUTO_WAIT_ROTATE_MS 600U
 #define ARM_AUTO_WAIT_PUMP_ON_MS 100U
-#define ARM_AUTO_WAIT_PUSH_MS 500U
+#define ARM_AUTO_WAIT_PUSH_MS 300U
 #define ARM_AUTO_WAIT_RELEASE_HEIGHT_MS 600U
 #define ARM_AUTO_WAIT_ROTATE_BACK_MS 900U
-#define ARM_AUTO_WAIT_RELEASE_MS 250U
+#define ARM_AUTO_WAIT_RELEASE_MS 550U
 #define ARM_AUTO_RETRACT_PUSH_ANGLE 0.0f
 #define ARM_AUTO_RETREAT_SPEED_MPS 0.25f
 #define ARM_AUTO_RETREAT_MIN_TIME_MS 300U
 #define ARM_AUTO_RETREAT_MAX_TIME_MS 2500U
 
-#define PUMP_VALVE_GPIO_Port GPIOE
-#define PUMP_VALVE_Pin GPIO_PIN_3
-#define PUMP_RELAY_GPIO_Port GPIOE
-#define PUMP_RELAY_Pin GPIO_PIN_4
+#define PUMP_VALVE_GPIO_Port Relay1_GPIO_Port
+#define PUMP_VALVE_Pin Relay1_Pin
+#define PUMP_RELAY_GPIO_Port Relay0_GPIO_Port
+#define PUMP_RELAY_Pin Relay0_Pin
 
 using Motor_PosCtrl_t = controllers::MotorPosController;
 using Motor_VelCtrl_t = controllers::MotorVelController;
@@ -297,11 +297,11 @@ static void Arm_softTIM(void *argument) {
       pos_catch_motor->setRef(ARM_CATCH_PUSH_ANGLE);
       if (AutoStepTimeout(ARM_AUTO_WAIT_PUSH_MS, now_ms)) {
         Arm_AutoVehicleMove(g_auto_retreat_length_m, true);
-        AutoCatchEnterState(AUTO_CATCH_VEHICLE_RETREAT, now_ms);
+        AutoCatchEnterState(AUTO_CATCH_GO_RELEASE_HEIGHT, now_ms);
       }
       break;
 
-    case AUTO_CATCH_VEHICLE_RETREAT: // 推出后退一段距离，避免物体被抓起后贴着墙壁等障碍物
+    case AUTO_CATCH_VEHICLE_RETREAT: // 推出后退一段距离，避免物体被抓起后贴着墙壁等障碍物移动时发生碰撞。
       Arm_AutoVehicleMove(g_auto_retreat_length_m, true);
       if (AutoStepTimeout(AutoRetreatDurationMs(g_auto_retreat_length_m), now_ms)) {
         Arm_AutoVehicleMove(g_auto_retreat_length_m, false);
@@ -314,14 +314,16 @@ static void Arm_softTIM(void *argument) {
       pos_raiseandlower_motor->enable();
       pos_raiseandlower_motor->setRef(ARM_RELEASE_HEIGHT);
       if (AutoStepTimeout(ARM_AUTO_WAIT_RELEASE_HEIGHT_MS, now_ms)) {
-        AutoCatchEnterState(AUTO_CATCH_ROTATE_BACK, now_ms);
+        AutoCatchEnterState(AUTO_CATCH_IDLE, now_ms);
       }
       break;
 
-    case AUTO_CATCH_ROTATE_BACK: // 到达释放高度后旋转回初始位置准备放下物体
+    case AUTO_CATCH_ROTATE_BACK: // 到达释放高度后旋转回初始位置准备放下物体，收回catch部分增加稳定性
       vel_rotate_motor->disable();
       pos_rotate_motor->enable();
       pos_rotate_motor->setRef(ARM_RESET_ANGLE);
+      pos_catch_motor->enable();
+      pos_catch_motor->setRef(ARM_AUTO_RETRACT_PUSH_ANGLE);
       if (AutoStepTimeout(ARM_AUTO_WAIT_ROTATE_BACK_MS, now_ms)) {
         AutoCatchEnterState(AUTO_CATCH_RELEASE, now_ms);
       }
@@ -329,9 +331,6 @@ static void Arm_softTIM(void *argument) {
 
     case AUTO_CATCH_RELEASE: // 旋转回初始位置后关闭吸泵放下物体
       vel_catch_motor->disable();
-      pos_catch_motor->enable();
-      pos_catch_motor->setRef(ARM_AUTO_RETRACT_PUSH_ANGLE);
-      Pump_Release(&pump, 1);
       if (AutoStepTimeout(ARM_AUTO_WAIT_RELEASE_MS, now_ms)) {
         Arm_AutoVehicleMove(g_auto_retreat_length_m, false);
         arm_vel_out = 0;
@@ -345,6 +344,7 @@ static void Arm_softTIM(void *argument) {
       break;
 
     case AUTO_CATCH_IDLE:
+
     default:
       break;
     }
@@ -403,15 +403,15 @@ void Arm_Init(void) {
   Pump_Init(&pump, &pump_config);
 
   controllers::MotorVelController::Config arm_catch_vel_cfg{};
-  arm_catch_vel_cfg.pid.Kp = 25.0f;
-  arm_catch_vel_cfg.pid.Ki = 0.15f;
-  arm_catch_vel_cfg.pid.Kd = 20.0f;
-  arm_catch_vel_cfg.pid.abs_output_max = 5000.0f;
+  arm_catch_vel_cfg.pid.Kp = 500.0f;
+  arm_catch_vel_cfg.pid.Ki = 0.1f;
+  arm_catch_vel_cfg.pid.Kd = 0.0f;
+  arm_catch_vel_cfg.pid.abs_output_max = 8000.0f;
 
   controllers::MotorVelController::Config arm_rotate_vel_cfg{};
-  arm_rotate_vel_cfg.pid.Kp = 100.0f;
-  arm_rotate_vel_cfg.pid.Ki = 0.8f;
-  arm_rotate_vel_cfg.pid.Kd = 20.0f;
+  arm_rotate_vel_cfg.pid.Kp = 500.0f;
+  arm_rotate_vel_cfg.pid.Ki = 0.1f;
+  arm_rotate_vel_cfg.pid.Kd = 0.0f;
   arm_rotate_vel_cfg.pid.abs_output_max = 8000.0f;
 
   controllers::MotorVelController::Config arm_raiseandlower_vel_cfg{};
@@ -421,25 +421,25 @@ void Arm_Init(void) {
   arm_raiseandlower_vel_cfg.pid.abs_output_max = 8000.0f;
 
   controllers::MotorPosController::Config arm_catch_pos_cfg{};
-  arm_catch_pos_cfg.velocity_pid.Kp = 100.0f;
-  arm_catch_pos_cfg.velocity_pid.Ki = 0.5f;
-  arm_catch_pos_cfg.velocity_pid.Kd = 0.9f;
-  arm_catch_pos_cfg.velocity_pid.abs_output_max = 5000.0f;
-  arm_catch_pos_cfg.position_pid.Kp = 1.0f;
-  arm_catch_pos_cfg.position_pid.Ki = 0.002f;
-  arm_catch_pos_cfg.position_pid.Kd = 0.8f;
-  arm_catch_pos_cfg.position_pid.abs_output_max = 500.0f;
-  arm_catch_pos_cfg.pos_vel_freq_ratio = 1;
+  arm_catch_pos_cfg.velocity_pid.Kp = 500.0f;
+  arm_catch_pos_cfg.velocity_pid.Ki = 0.1f;
+  arm_catch_pos_cfg.velocity_pid.Kd = 0.0f;
+  arm_catch_pos_cfg.velocity_pid.abs_output_max = 8000.0f;
+  arm_catch_pos_cfg.position_pid.Kp = 2.0f;
+  arm_catch_pos_cfg.position_pid.Ki = 0.0f;
+  arm_catch_pos_cfg.position_pid.Kd = 0.2f;
+  arm_catch_pos_cfg.position_pid.abs_output_max = 400.0f;
+  arm_catch_pos_cfg.pos_vel_freq_ratio = 10;
 
   controllers::MotorPosController::Config arm_rotate_pos_cfg{};
-  arm_rotate_pos_cfg.velocity_pid.Kp = 100.0f;
-  arm_rotate_pos_cfg.velocity_pid.Ki = 0.5f;
-  arm_rotate_pos_cfg.velocity_pid.Kd = 0.9f;
+  arm_rotate_pos_cfg.velocity_pid.Kp = 500.0f;
+  arm_rotate_pos_cfg.velocity_pid.Ki = 0.1f;
+  arm_rotate_pos_cfg.velocity_pid.Kd = 0.0f;
   arm_rotate_pos_cfg.velocity_pid.abs_output_max = 8000.0f;
-  arm_rotate_pos_cfg.position_pid.Kp = 24.5f;
-  arm_rotate_pos_cfg.position_pid.Ki = 0.42f;
-  arm_rotate_pos_cfg.position_pid.Kd = 100.0f;
-  arm_rotate_pos_cfg.position_pid.abs_output_max = 500.0f;
+  arm_rotate_pos_cfg.position_pid.Kp = 2.0f;
+  arm_rotate_pos_cfg.position_pid.Ki = 0.0f;
+  arm_rotate_pos_cfg.position_pid.Kd = 0.2f;
+  arm_rotate_pos_cfg.position_pid.abs_output_max = 400.0f;
   arm_rotate_pos_cfg.pos_vel_freq_ratio = 10;
 
   controllers::MotorPosController::Config arm_raiseandlower_pos_cfg{};
