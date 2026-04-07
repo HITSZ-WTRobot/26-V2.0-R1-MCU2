@@ -1,7 +1,9 @@
 #include "controller_receive.hpp"
+#include "interboard_comm.hpp"
 #include "watchdog.hpp"
 #define RAWDATA_SIZE 14   // 每一帧大小
 #define BUFFER_SIZE 14    // DMA接收缓冲区大小
+#define RX_DMA_BUF_SIZE 64
 #define FRAME_HEADER 0xAA // 帧头
 #define FRAME_TAIL 0xBB   // 帧尾
 #define BUTTON_NUM 9      // 按钮个数
@@ -15,7 +17,7 @@ static inline uint32_t EnterCriticalSection() {
   return primask;
 }
 
-static inline void ExitCriticalSection(const uint32_t primask) {
+static inline void ExitCriticalSection(const uint32_t primask) {// 恢复之前的中断状态
   if ((primask & 1U) == 0U) {
     __enable_irq();
   }
@@ -26,6 +28,10 @@ uint32_t bbb = 0;
 
 uint32_t decode_count = 0;
 uint8_t buffer[14];
+static uint8_t rx_dma_buf[RX_DMA_BUF_SIZE];
+static uint8_t rx_frame_buf[RAWDATA_SIZE];
+static uint8_t rx_frame_fill = 0;
+static uint8_t interboard_uart4_rx_byte = 0;
 uint32_t decodesuccess_count = 0;             // 成功解码次数
 bool decode_enable = false;                   // 解码使能标志
 bool is_controller_connected = true;          // 遥控器连接状态
@@ -57,6 +63,51 @@ const osThreadAttr_t controller_attributes = {
     .priority = (osPriority_t)osPriorityHigh,
 };
 
+static void Auto_arm_control()
+{
+  constexpr float kAutoRetreatArmLengthM = 0.35f;
+
+  if (button_status & (1U << 8)) {
+    Arm_AutoCatchAbortKeepPump();
+    return;
+  }
+
+  Arm_SetAutoRetreatLength(kAutoRetreatArmLengthM);
+
+  if (Arm_AutoCatchBusy()) {
+    return;
+  }
+
+  // button0->低卷轴, button2->中卷轴, button6->高卷轴
+  if (button_status & (1U << 0)) {
+    (void)Arm_AutoCatchStart(ARM_AUTO_CATCH_LOW);
+  } else if (button_status & (1U << 2)) {
+    (void)Arm_AutoCatchStart(ARM_AUTO_CATCH_MID);
+  } else if (button_status & (1U << 6)) {
+    (void)Arm_AutoCatchStart(ARM_AUTO_CATCH_HIGH);
+  }
+}
+
+static void ProcessRxBytes(const uint8_t *data, uint16_t size) {
+  for (uint16_t i = 0; i < size; ++i) {
+    const uint8_t byte = data[i];
+
+    // 等待帧头，避免固定分包错位导致长期解码失败。
+    if (rx_frame_fill == 0U && byte != FRAME_HEADER) {
+      continue;
+    }
+
+    rx_frame_buf[rx_frame_fill++] = byte;
+
+    if (rx_frame_fill >= RAWDATA_SIZE) {
+      decode_count++;
+      memcpy(buffer, rx_frame_buf, RAWDATA_SIZE);
+      Buffer_Decode();
+      rx_frame_fill = 0U;
+    }
+  }
+}
+
 void Controller_receiver_Init(void) {
   for (int i = 0; i < BUTTON_NUM; i++) {
     button[i] = 0;
@@ -64,15 +115,42 @@ void Controller_receiver_Init(void) {
   }
   controller_watchdog.feed(CONTROLLER_WATCHDOG_TIMEOUT_MS);
   osThreadNew(controller_task, NULL, &controller_attributes);
-  HAL_UART_Receive_DMA(&huart1, buffer, 14);
+  HAL_UARTEx_ReceiveToIdle_DMA(&huart1, rx_dma_buf, RX_DMA_BUF_SIZE);
+  __HAL_DMA_DISABLE_IT(huart1.hdmarx, DMA_IT_HT);
+
+  (void)HAL_UART_Receive_IT(&huart4, &interboard_uart4_rx_byte, 1);
 }
 
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart) {
   if (huart->Instance == USART1) {
-    decode_count++;
+    ProcessRxBytes(rx_dma_buf, RX_DMA_BUF_SIZE);
+    HAL_UARTEx_ReceiveToIdle_DMA(&huart1, rx_dma_buf, RX_DMA_BUF_SIZE);
+    __HAL_DMA_DISABLE_IT(huart1.hdmarx, DMA_IT_HT);
+  } else if (huart->Instance == UART4) {
+    const uint8_t rx_byte = interboard_uart4_rx_byte;
+    if (HAL_UART_Receive_IT(&huart4, &interboard_uart4_rx_byte, 1) != HAL_OK) {
+      return;
+    }
+    InterboardComm_OnUartByte(rx_byte);
+  }
+}
 
-    Buffer_Decode();
-    HAL_UART_Receive_DMA(&huart1, buffer, BUFFER_SIZE);
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
+  if (huart->Instance == UART4) {
+    __HAL_UART_CLEAR_PEFLAG(huart);
+    __HAL_UART_CLEAR_FEFLAG(huart);
+    __HAL_UART_CLEAR_NEFLAG(huart);
+    __HAL_UART_CLEAR_OREFLAG(huart);
+
+    (void)HAL_UART_Receive_IT(&huart4, &interboard_uart4_rx_byte, 1);
+  }
+}
+
+void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size) {
+  if (huart->Instance == USART1) {
+    ProcessRxBytes(rx_dma_buf, Size);
+    HAL_UARTEx_ReceiveToIdle_DMA(&huart1, rx_dma_buf, RX_DMA_BUF_SIZE);
+    __HAL_DMA_DISABLE_IT(huart1.hdmarx, DMA_IT_HT);
   }
 }
 
@@ -82,7 +160,7 @@ void controller_task(void *argument) {
     if ((osEventFlagsWait(flags_id, 0x00000010U, osFlagsWaitAny, 0) &
          0xFF000010U) == 0x00000010U) {
       joystick_mode =
-          (JOYSTICK_MODE_E)(((int)joystick_mode + 1) % 3); // 三种模式循环切换
+          (JOYSTICK_MODE_E)(((int)joystick_mode + 1) % 4); // 四种模式循环切换
     }
 
     int16_t lx_t = 0;
@@ -96,6 +174,7 @@ void controller_task(void *argument) {
       ExitCriticalSection(primask);
     }
 
+    bool run_auto_arm_control = false;
     const uint32_t primask = EnterCriticalSection();
     switch (joystick_mode) {
     case CHASSIS_MODE:
@@ -127,10 +206,31 @@ void controller_task(void *argument) {
       arm_vel_rotate = 0;
       arm_vel_out = 0;
       break;
+    case AUTO_ALIGN_MODE:
+      run_auto_arm_control = true;
+      if (!Arm_AutoCatchBusy()) {
+        clamp_vel_out = 0;
+      }
+      clamp_vel_roll = 0;
+      clamp_vel_yaw = 0;
+      arm_vel_height = 0;
+      arm_vel_rotate = 0;
+      arm_vel_out = 0;
+
+      if (button_status & (1U << 8)) {
+        clamp_vel_out = 0;
+      }
+      
+      break;
     default:
       break;
     }
     ExitCriticalSection(primask);
+
+    if (run_auto_arm_control) {
+      // Do not wait for inter-board ACK while interrupts are disabled.
+      Auto_arm_control();
+    }
 
     osDelay(10);
   }
@@ -177,7 +277,12 @@ void Buffer_Decode(void) {
       button_status |= (1 << i);
     }
   }
-  bbb = osEventFlagsSet(flags_id, button_status);
+  uint32_t publish_flags = button_status;
+  if (joystick_mode == AUTO_ALIGN_MODE) {
+    // 自动对齐模式下仅保留模式切换键事件，避免其他任务消费同一按键位产生冲突。
+    publish_flags &= (1U << 4);
+  }
+  bbb = osEventFlagsSet(flags_id, publish_flags);
   LX_T = (int16_t)LX;
   LY_T = (int16_t)LY;
   RX_T = (int16_t)RX;
